@@ -15,7 +15,7 @@ from notion_client import Client
 import bot_teams
 
 from collections import deque
-from bot_nlp import get_chat_text, looks_like_task, match_task_candidate
+from bot_nlp import get_chat_text, looks_like_task, match_task_candidate, task_similarity
 
 import os
 from urllib.parse import unquote
@@ -120,6 +120,111 @@ def _creates_cycle(task_id: str, prereq_id: str, all_tasks: list[dict]) -> bool:
             visited.add(cur)
             stack.extend(parents.get(cur, []))
     return False
+
+
+def _shift_dependents_bfs(
+    root_id: str,
+    root_new_dl: date,
+    delta_days: int,
+    ds_id: str,
+    chat_id: str | None,
+    cfg: dict | None,
+    all_tasks: list[dict] | None = None,
+    reason: str | None = None,
+) -> list[tuple[str, str, date, date]]:
+    """BFS outward from a delayed/missed prerequisite, pushing downstream deadlines only when conflicted."""
+    if delta_days <= 0:
+        return []
+    tasks = all_tasks if all_tasks is not None else _query_all(ds_id)
+    by_id = {t["id"]: t for t in tasks}
+    root_page = by_id.get(root_id)
+    if not root_page or root_page["properties"].get("Completed", {}).get("checkbox", False):
+        return []
+
+    children: dict[str, list[str]] = {}
+    orig_dl: dict[str, date | None] = {}
+    eff_dl: dict[str, date] = {root_id: root_new_dl}
+    for t in tasks:
+        if t["properties"].get("Completed", {}).get("checkbox", False):
+            continue
+        tid = t["id"]
+        dl_str = (t["properties"].get("Deadline", {}).get("date") or {}).get("start", "")
+        try:
+            d = date.fromisoformat(dl_str[:10]) if dl_str else None
+        except ValueError:
+            d = None
+        orig_dl[tid] = d
+        if d and tid != root_id:
+            eff_dl[tid] = d
+        for pre in t["properties"].get("Prerequisite", {}).get("relation", []):
+            if pre["id"] != tid:
+                children.setdefault(pre["id"], []).append(tid)
+
+    queue = deque([(root_id, root_new_dl, delta_days)])
+    shifted_ids: dict[str, date] = {}
+    visits: dict[str, int] = {}
+    while queue:
+        pid, p_dl, p_delta = queue.popleft()
+        for cid_task in children.get(pid, []):
+            visits[cid_task] = visits.get(cid_task, 0) + 1
+            if visits[cid_task] > len(by_id) + 2:
+                continue  # guard against pre-existing cycles
+            c_orig = orig_dl.get(cid_task)
+            if c_orig is None:
+                queue.append((cid_task, p_dl, p_delta))
+                continue
+            cur_dl = eff_dl.get(cid_task, c_orig)
+            if cur_dl <= p_dl:
+                new_dl = max(cur_dl + timedelta(days=p_delta), p_dl + timedelta(days=1))
+                step_delta = (new_dl - cur_dl).days
+                eff_dl[cid_task] = new_dl
+                shifted_ids[cid_task] = new_dl
+                queue.append((cid_task, new_dl, step_delta))
+
+    if not shifted_ids:
+        return []
+
+    shifted: list[tuple[str, str, date, date]] = []
+    for tid, new_dl in shifted_ids.items():
+        new_dl_prop = {"date": {"start": new_dl.isoformat()}}
+        notion.pages.update(tid, properties={"Deadline": new_dl_prop})
+        t = by_id[tid]
+        t["properties"]["Deadline"] = new_dl_prop
+        title = _safe_title(t)
+        ar = t["properties"].get("Assignee", {}).get("rich_text", [])
+        raw_a = (ar[0]["text"]["content"].strip() if ar else "") or "Someone"
+        old_d = orig_dl[tid] or new_dl
+        shifted.append((title, raw_a, old_d, new_dl))
+        print(f"[BFS Shift] '{title}' ({raw_a}): {old_d.isoformat()} -> {new_dl.isoformat()}")
+
+    root_title = _safe_title(root_page)
+    root_lbl = root_new_dl.strftime("%b %d").replace(" 0", " ")
+    why = reason or f"moved to {root_lbl}"
+    members = (cfg or {}).get("members") or {}
+
+    if len(shifted) == 1:
+        t_title, raw_a, _, new_dl = shifted[0]
+        mention, mentions = _mention(cfg, raw_a)
+        new_lbl = new_dl.strftime("%b %d").replace(" 0", " ")
+        msg = f'Hey {mention}, since "{root_title}" {why}, I pushed "{t_title}" back to {new_lbl} so your timeline stays realistic.'
+        bot_teams.send(msg, chat_id=chat_id, mentions=mentions)
+    else:
+        mentions_list: list[tuple[str, str]] = []
+        lines = []
+        for t_title, raw_a, _, new_dl in shifted:
+            first = _first_name(raw_a, "Unassigned")
+            info = members.get(first.lower())
+            if info and info.get("mri"):
+                idx = len(mentions_list)
+                mentions_list.append((info["mri"], first))
+                who = f'<at id="{idx}">{first}</at>'
+            else:
+                who = first
+            new_lbl = new_dl.strftime("%b %d").replace(" 0", " ")
+            lines.append(f"• <b>{t_title}</b> ({who}), now due {new_lbl}")
+        msg = f'Heads up, since "{root_title}" {why}, I shifted the downstream deadlines:<br/>' + "<br/>".join(lines)
+        bot_teams.send(msg, chat_id=chat_id, mentions=mentions_list or None)
+    return shifted
 
 
 def load_chats() -> dict:
@@ -311,7 +416,7 @@ def analyze_message(
         "Extract ALL task actions from the message and/or any attached whiteboard/notes image. Understand natural English, Tagalog, and colloquial Taglish (split across lines OR connectors like 'and', 'then', 'also', 'at', 'tapos', ',', ';'):\n"
         "- ocr_confidence: float 0.0-1.0 for attached images (1.0 if no image). Be strict: 0.95-1.0 ONLY for crisp typed/printed text; 0.75-0.89 for clear handwriting; 0.50-0.74 for messy/blurry/skewed handwriting; <0.50 if mostly illegible. Lower the score if ANY word, name, or date had to be guessed.\n"
         "- action:\n"
-        "  * 'assign': someone takes, is assigned, reassigns, or updates a task (e.g. '[Name] will [task]', 'I will/can [task]', 'ako na sa [task]', 'ako na bahala sa [task]', 'si [Name] na sa [task]', 'kay [Name] yung [task]', '[task] - [Name] - [date]'). Also use 'assign' when a reply reassigns or updates a quoted task in [Replying to: ...] (e.g. 'ako na pala dito', 'I'll take this', 'si [Name] na lang dito', 'sa Friday na lang pala'), using the task from [Replying to: ...].\n"
+        "  * 'assign': someone takes, is assigned, reassigns, or updates a task (e.g. '[Name] will [task]', 'I will/can [task]', 'ako na sa [task]', 'ako na bahala sa [task]', 'si [Name] na sa [task]', 'kay [Name] yung [task]', '[task] - [Name] - [date]'). Also use 'assign' when a reply reassigns, reschedules, or sets/changes the prerequisite of a quoted task in [Replying to: ...] (e.g. 'ako na pala dito', 'I'll take this', 'si [Name] na lang dito', 'sa Friday na lang pala', 'after iprepare yung ppt', 'pagkatapos ng [task]', 'depends on [task]'), OR in standalone edits like '[task A] is after [task B]': set task to the quoted/edited task (e.g. from '(tasks: ...)' or '[task A]'), set prerequisite_task to X/[task B], and keep unmentioned assignee/deadline as null (NEVER copy the quoted message's deadline or assignee onto X).\n"
         f"  * 'complete': task is finished/done or stated as already performed, including unhyphenated Taglish perfect tense (e.g. 'I have gone to class', 'tapos na', 'tapos ko na', 'naprint ko na', 'nasend na', 'nagawa ko na', 'napasa ko na', 'oks na', 'goods na', 'na-push ko na'). Strip prefixes like 'na-'/'nag-' so task name matches the base task (e.g. 'naprint ko na ang paper' -> task='print paper'). If the message just says 'done'/'finished'/'tapos na'/'oks na' without naming a task, prefer any task listed in [Replying to: ...] first; otherwise infer the open task assigned to '{sender}' from Active open tasks in Notion (or the only open task if unassigned). Set assignee=null for 'complete'. Note: 'g' / 'g na' means 'let's go', NOT complete.\n"
         "  * 'uncomplete': reopen a mistakenly completed task (e.g. 'reopen [task]', 'undo [task]', 'di pa pala tapos yung [task]', 'hindi pa tapos [task]').\n"
         "  * 'delete': cancel or remove a task (e.g. 'cancel [task]', 'delete [task]', 'remove [task]', 'wag na yung [task]', 'tanggalin yung [task]', 'burahin yung [task]').\n"
@@ -321,7 +426,7 @@ def analyze_message(
         "  * 'query_link': user asks for the Notion tracker / board / flowchart link (e.g. 'link?', 'asan yung notion?', 'pahingi ng tracker link'). Set task=null, assignee=null.\n"
         "  * 'ignore': casual chatter or no task action.\n"
         f"- assignee: Person assigned. If first-person ('I', 'me', 'myself', 'ako', 'ko', 'akin', 'sakin', 'ako na'), use sender '{sender}'. Only set if explicitly stated, else null.\n"
-        "- task: Clean, concise task name (strip filler words like 'yung', 'ang', 'na', 'ko'). If referring to an existing task in Recent tasks or Active open tasks (even in another language, e.g. Tagalog vs English, or via a quoted [Replying to: ...] block), reuse that exact existing task name.\n"
+        "- task: Clean, concise task name (strip filler words like 'yung', 'ang', 'na', 'ko'). Reuse an exact existing task name from Recent tasks or Active open tasks ONLY when referring to the same deliverable (e.g. in another language or via [Replying to: ...]); NEVER merge a new task with a different object/subject into an existing task just because they share a verb (e.g. 'research rrl' is NOT 'Research topics', 'write intro' is NOT 'write conclusion').\n"
         "- deadline: ISO 8601 (YYYY-MM-DD) or null. Resolve relative phrases using the calendar above: "
         "'today'/'ngayon'/'mamaya' = today; 'tomorrow'/'bukas'/'bkas' = +1 day; 'sa makalawa' = +2 days; "
         "'this <day>'/'on <day>'/'<day>'/'sa <day>'/'ngayong <day>' (lunes..linggo) = today if today IS <day>, otherwise the nearest upcoming <day>; "
@@ -337,6 +442,7 @@ def analyze_message(
         f"Examples:\n"
         f"  1) 'I will go to school tomorrow and steven will bring the laptop after' -> (1) task='go to school', assignee='{sender or 'sender'}', deadline=tomorrow, prerequisite_task=null; (2) task='bring the laptop', assignee='steven', deadline=null, prerequisite_task='go to school'.\n"
         f"  2) 'ako na bahala sa slides bukas tapos si jonas mag-review sa makalawa' -> (1) task='slides', assignee='{sender or 'sender'}', deadline=+1d, prerequisite_task=null; (2) task='review slides', assignee='jonas', deadline=+2d, prerequisite_task='slides'.\n"
+        "  3) '[Replying to: \"Present ko paper sa monday (tasks: present paper)\"]\\nAfter iprepare yung ppt' -> (1) action='assign', task='present paper', assignee=null, deadline=null, prerequisite_task='prepare ppt'.\n"
         f"Message:\n{text or '(see attached image)'}"
     )
     last_err = None
@@ -678,8 +784,14 @@ def handle_action(data: dict, sender: str = "", sync: bool = True, chat_id: str 
             if not props:
                 print(f"[Skip] Task already exists: {task_name}")
                 return False
+            old_dl_str = (page["properties"].get("Deadline", {}).get("date") or {}).get("start", "")
             notion.pages.update(page["id"], properties=props)
             print(f"[Done] Updated task {task_name}: {', '.join(props.keys())}")
+            if "Deadline" in props and _valid_iso_date(old_dl_str[:10]):
+                old_dl = date.fromisoformat(old_dl_str[:10])
+                new_dl = date.fromisoformat(data["deadline"])
+                if new_dl > old_dl and not page["properties"].get("Completed", {}).get("checkbox", False):
+                    _shift_dependents_bfs(page["id"], new_dl, (new_dl - old_dl).days, ds_id, cid, cfg)
         else:
             props["Task Name"] = {"title": [{"text": {"content": task_name}}]}
             notion.pages.create(parent={"database_id": db_id}, properties=props)
@@ -896,7 +1008,17 @@ def poll_notion_changes(cid: str, cfg: dict):
         ]
         if curr != prev:
             print(f"[Notion Sync] Manual change detected in '{cfg.get('name', cid[:12])}'")
-            sync_flowchart(cfg, tasks=tasks, chat_id=cid)
+            any_shifted = False
+            for tid, snap_val in curr.items():
+                if tid not in prev or snap_val[0]:
+                    continue
+                old_s, new_s = prev[tid][3][:10], snap_val[3][:10]
+                if _valid_iso_date(old_s) and _valid_iso_date(new_s):
+                    old_dl, new_dl = date.fromisoformat(old_s), date.fromisoformat(new_s)
+                    if new_dl > old_dl:
+                        if _shift_dependents_bfs(tid, new_dl, (new_dl - old_dl).days, ds, cid, cfg, all_tasks=tasks):
+                            any_shifted = True
+            sync_flowchart(cfg, tasks=None if any_shifted else tasks, chat_id=cid)
             for t in newly_done:
                 _notify_dependents(t, "", cid, cfg, ds)
     except Exception as e:
@@ -925,6 +1047,7 @@ def check_deadlines(chats: dict | None = None) -> bool:
                 cfg["data_source_id"],
                 filter={"property": "Completed", "checkbox": {"equals": False}},
             )
+            chat_shifted = False
 
             for t in open_tasks:
                 if reminded.get(t["id"]) == today_iso:
@@ -960,8 +1083,16 @@ def check_deadlines(chats: dict | None = None) -> bool:
                     reminded[t["id"]] = today_iso
                     changed = True
                     print(f"[Reminder] Sent for '{title}' ({days_left}d) to {assignee}")
+                    if days_left < 0:
+                        if _shift_dependents_bfs(
+                            t["id"], today, max(1, -days_left), cfg["data_source_id"], cid, cfg,
+                            all_tasks=open_tasks, reason="is past due",
+                        ):
+                            chat_shifted = True
                 else:
                     all_ok = False
+            if chat_shifted:
+                sync_flowchart(cfg, chat_id=cid)
         except Exception as e:
             all_ok = False
             print(f"[Reminder Error] {cfg.get('name', cid[:12])}: {e}")
@@ -1131,19 +1262,39 @@ if __name__ == "__main__":
                             continue
                         draft = pending_confirm[cid]["actions"] if (cid in pending_confirm and not images) else None
                         actions, confidence = analyze_message(text, sender, images, chat_id=cid, pending_draft=draft)
-                        # Preserve unchanged fields (e.g. deadline) from pending OCR draft when user only patches one field
-                        if draft and actions:
+                        # Merge partial OCR draft patches so unmodified tasks and fields stay intact
+                        if draft and actions and any(a.get("action") in ("create", "assign", "delete") for a in actions):
+                            merged = [dict(d) for d in draft]
                             for i, a in enumerate(actions):
-                                if a.get("action") not in ("create", "assign"):
+                                act = a.get("action")
+                                if act not in ("create", "assign", "delete"):
                                     continue
-                                base = next(
-                                    (d for d in draft if (d.get("task") or "").lower() == (a.get("task") or "").lower()),
-                                    draft[i] if len(actions) == len(draft) else None,
+                                a_task = (a.get("task") or "").strip()
+                                idx = next(
+                                    (j for j, d in enumerate(merged) if (d.get("task") or "").strip().lower() == a_task.lower()),
+                                    None,
                                 )
-                                if base:
-                                    for field in ("assignee", "deadline", "prerequisite_task"):
-                                        if not a.get(field) and base.get(field):
-                                            a[field] = base[field]
+                                if idx is None and a_task:
+                                    best_j, best_s = None, 0.0
+                                    for j, d in enumerate(merged):
+                                        s = task_similarity(a_task, d.get("task") or "")
+                                        if s > best_s:
+                                            best_j, best_s = j, s
+                                    if best_s >= 0.6:
+                                        idx = best_j
+                                if idx is None and len(actions) == len(merged) and i < len(merged):
+                                    idx = i
+                                if act == "delete":
+                                    if idx is not None:
+                                        merged.pop(idx)
+                                elif idx is not None:
+                                    merged[idx]["action"] = act
+                                    for field in ("task", "assignee", "deadline", "prerequisite_task"):
+                                        if a.get(field):
+                                            merged[idx][field] = a[field]
+                                elif a_task:
+                                    merged.append(a)
+                            actions = merged
                         # Deterministic chain when message starts with 'Tapos...'/'Then...'/'After...'/'Sunod...'
                         if (
                             actions
@@ -1202,6 +1353,8 @@ if __name__ == "__main__":
                                 save_chats(chats)
                             threading.Thread(target=sync_flowchart, args=(cfg, None, cid), daemon=True).start()
                             bot_teams.react(msg_id, chat_id=cid)
+                            if resolved_pend:
+                                bot_teams.react(resolved_pend["orig_msg_id"], chat_id=cid)
                 except Exception as e:
                     print(f"[Chat Error] {cfg.get('name', cid[:12])}: {e}")
         except Exception as e:

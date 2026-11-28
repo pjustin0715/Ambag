@@ -74,6 +74,8 @@ _BOT_SIGNATURES = (
     "We just have one task left:",
     'you just have "',
     'just has "',
+    "so your timeline stays realistic.",
+    "I shifted the downstream deadlines:",
 )
 
 TAGLISH_RE = re.compile(
@@ -153,10 +155,11 @@ def get_chat_text(limit: int = 10, chat_id: str | None = None, msg_tasks: dict[s
             u for u in re.findall(r'<img[^>]+src="([^"]+)"', raw_no_quote, flags=re.I)
             if not any(h in u.lower() for h in _SKIP_IMG_HINTS)
         ]
+        body = _strip_tags(raw_no_quote)
         text = clean_teams_text(raw, msg_tasks=msg_tasks)
         sender = (m.get("imdisplayname") or m.get("fromGivenNameInToken") or "").strip()
         sender_mri = (m.get("from") or "").rsplit("/", 1)[-1]
-        if (text or imgs) and not text.startswith(BOT_PREFIX) and not any(sig in text for sig in _BOT_SIGNATURES):
+        if (text or imgs) and not body.startswith(BOT_PREFIX) and not any(sig in body for sig in _BOT_SIGNATURES):
             messages.append((m.get("id", ""), text, sender, sender_mri, imgs))
     return messages
 
