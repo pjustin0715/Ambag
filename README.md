@@ -1,48 +1,29 @@
-# Ambag 🤖
+# Ambag
 
-An AI-powered project management bot for Microsoft Teams that turns group chat conversations into structured tasks in Notion and automatically notifies members when prerequisite tasks are completed.
-
-Built with **Gemini**, **Notion API**, and a lightweight **MS Teams Web API connector** that requires zero Azure bot registrations or tenant admin privileges.
+A Microsoft Teams bot for group projects that reads your English, Tagalog, and Taglish chats (plus whiteboard or note photos) and keeps a Notion task list and Mermaid flowchart synced automatically. Works straight from web session tokens, so you don't need Azure Bot registration or tenant admin access.
 
 ---
 
-## Features
+## What it does
 
-- **Natural Language Parsing**: Understands conversational project updates (powered by Gemini Structured Outputs).
-- **Notion Sync**: Automatically creates tasks, assigns members, sets deadlines, and marks tasks complete.
-- **Dependency Chaining**: Link tasks with prerequisites (`do Task B after Task A`). When Task A is completed, the bot automatically pings Task B's assignee in Teams.
-- **Zero Admin Privileges Required**: Works in restricted enterprise / university tenants (`.edu`) by using web session tokens.
-- **Silent & Clean**: Does not spam confirmation messages; only sends actionable notifications when dependent tasks are unlocked.
-
----
-
-## Notion Database Setup
-
-Create a database in Notion with the following properties:
-
-| Property Name | Type | Notes |
-|---|---|---|
-| `Task Name` | **Title** | The name of the task |
-| `Assignee` | **Text** | Member name / handle |
-| `Deadline` | **Date** | ISO date (`YYYY-MM-DD`) |
-| `Completed` | **Checkbox** | Checked when task is finished |
-| `Prerequisite` | **Relation** | Related to the **same database** (self-relation) |
-
-Connect your Notion integration to this database (`...` top-right $\rightarrow$ **Connections** $\rightarrow$ select your integration).
+- **Understands English, Tagalog, and Taglish:** A local NLTK and regex filter drops casual chatter before any AI API gets called, and handles Teams replies (including replies to photos), reassignments, prerequisite changes, cancellations, and reopenings.
+- **Reads whiteboard and handwritten photos:** Ignores stickers, emojis, and GIFs. If the bot isn't sure about handwriting (confidence below `0.90`), it reacts with `❓` and asks you to confirm with `👍`, scrap it with `👎`/`❌`, or reply with just the fixes without wiping the rest of the draft.
+- **Tracks dependencies and shifts deadlines:** Models prerequisites as a DAG, blocks circular links, `@mentions` the next person when a prerequisite finishes, and uses BFS to push conflicting downstream deadlines forward if a task gets delayed or goes past due.
+- **Syncs two ways with Notion:** Auto-creates a separate Notion page whenever it joins a new group chat, posts a short privacy notice, updates the page title when the chat is renamed, renders a Project Pulse summary with a 4-color Mermaid flowchart (`done`, `ready`, `blocked`, `overdue`), and checks Notion every ~10s for manual edits.
+- **Answers status questions and sends daily reminders:** Ask things like `"ano pa gagawin ni steven?"`, `"what's left?"`, or `"link?"` directly in chat. Also sends daily 9:00 AM reminders for tasks due in 7 days, tomorrow, today, or past due (deduped so nobody gets spammed twice in a day).
+- **Multi-provider LLM fallback:** Falls back cleanly through `Groq (qwen3.8-27b / gpt-oss-20b) -> OpenRouter (openrouter/free) -> Gemini (3.5-flash-lite / 3.8-flash / 4-hydrogen) -> OpenRouter (openai/gpt-4o-mini)` with HTTP retries and per-chat error isolation.
 
 ---
 
-## Installation & Setup
+## Setup
 
-### 1. Clone & Install Dependencies
+### 1. Clone and install (Python 3.10+)
 
 ```bash
 git clone <your-repo-url>
 cd ambag
 
-# Create and activate virtual environment
 python -m venv .venv
-
 # Windows
 .venv\Scripts\activate
 # Mac / Linux
@@ -51,50 +32,71 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-### 2. Environment Variables
+### 2. Notion setup
 
-Create a `.env` file in the root directory:
+Create a root page in Notion, share it with your Notion integration (`...` top-right -> **Connections** -> select your integration), and copy its page ID into `notion_root_page_id`. Ambag will automatically create a new subpage (Task List DB, Project Pulse callout, and Mermaid flowchart) for every new Teams group chat. *(If you only want a single pre-made database, `notion_db_id` and `teams_chat_id` still work too.)*
 
-```env
-gemini=YOUR_GEMINI_API_KEY
-notion=YOUR_NOTION_INTEGRATION_TOKEN
-notion_db_id=YOUR_NOTION_DATABASE_ID
-teams_chat_id=YOUR_TEAMS_CHAT_ID
-teams_token=YOUR_TEAMS_BEARER_TOKEN
-```
+### 3. Add `.env` keys and Teams tokens
 
-#### How to get `teams_chat_id` and `teams_token`:
-1. Open [Teams on Web](https://teams.cloud.microsoft) in Chrome or Edge.
-2. Press `F12` to open Developer Tools and switch to the **Network** tab.
-3. In the filter box, type `messages`.
-4. Send a test message in your target group chat.
-5. Click the `messages` request in DevTools:
-   - **`teams_chat_id`**: Look at the Request URL:  
-     `https://teams.cloud.microsoft/api/chatsvc/.../conversations/<CHAT_ID>/messages`  
-     Copy the ID between `conversations/` and `/messages` (e.g. `19:...@unq.gbl.spaces`).
-   - **`teams_token`**: In **Request Headers**, find `Authorization: Bearer <TOKEN>` and copy everything after `Bearer `.
-
----
-
-## Running the Bot
+Run the setup script:
 
 ```bash
-python bot_main.py
+python bot_main.py --setup
 ```
 
-The console will display real-time logs for:
-- Incoming messages detected in Teams
-- Extracted JSON actions from Gemini
-- Notion database operations (`[Done] Created task`, `[Done] Assigned`, `[Done] Completed`)
-- Sent prerequisite reminder notifications
+In Microsoft Teams Web (`https://teams.cloud.microsoft`, press `F12` -> **Network**):
+- Copy a `messages` request as **cURL** and paste it to fill `teams_token` (and `teams_chat_id`).
+- Copy an `imgo` image request as **cURL** if you want image OCR (`teams_media_token`).
+- Fill in your Notion and LLM API keys when prompted.
+
+Your `.env` should look like this:
+
+```env
+notion=YOUR_NOTION_INTEGRATION_TOKEN
+notion_root_page_id=YOUR_NOTION_ROOT_PAGE_ID
+groq=YOUR_GROQ_API_KEY
+openrouter=YOUR_OPENROUTER_API_KEY
+gemini=YOUR_GEMINI_API_KEY
+teams_token=YOUR_TEAMS_TOKEN
+teams_media_token=YOUR_TEAMS_MEDIA_TOKEN
+ocr_threshold=0.90
+```
 
 ---
 
-## Example Chat Commands
+## Running it
 
-| Intent | Example Teams Message | Result |
+| Command | What it does |
+|---|---|
+| `python bot_main.py` | Starts polling Teams, two-way Notion sync (~10s), and daily 9:00 AM reminders |
+| `python bot_main.py --setup` | Interactive `.env` and Teams cURL token setup |
+| `python bot_main.py --remind` | Runs deadline reminders and overdue BFS shifts once (handy for cron) |
+| `python bot_nlp.py` | Runs local Taglish and NLP matching self-checks |
+| `python benchmark_algos.py` | Runs offline demos and runtime benchmarks for fuzzy matching, DFS, and BFS |
+
+---
+
+## Example messages
+
+| Intent | Example in Teams | What happens |
 |---|---|---|
-| **Create Task** | `do sprint 1 on 2026-09-25` | Creates "sprint 1" with deadline `2026-09-25` |
-| **Assign Task** | `steven will do sprint 1` | Sets Assignee of "sprint 1" to `steven` |
-| **Chained Task** | `do sprint 4 after sprint 3 on 2026-10-26` | Creates "sprint 4" with "sprint 3" as prerequisite |
-| **Complete Task** | `sprint 3 done` | Marks "sprint 3" complete and alerts: `🔔 @steven, sprint 3 is done. You can start sprint 4!` |
+| **Create with deadline** | `do sprint 1 on 2026-09-25` | Creates `sprint 1` due `2026-09-25` |
+| **Chained sprint task** | `do sprint 4 after sprint 3 on 2026-10-26` | Creates `sprint 4` due `2026-10-26` linked after `sprint 3` |
+| **Chained Taglish tasks** | `Ako na sa research bukas, tapos si Jonas sa slides sa Thursday` | Creates both tasks in Notion with a dependency arrow and deadlines |
+| **Reassign via reply** | *(reply)* `Ako na pala dito` | Reassigns the quoted task to you |
+| **Edit prerequisite** | *(reply)* `After iprepare yung ppt` | Links `prepare ppt` as a prerequisite of the quoted task |
+| **Complete task** | `sprint 3 done` / `naprint ko na ang paper` *(or reply `Done`)* | Checks it off, turns the node green, and `@mentions` whoever is unblocked |
+| **Cancel or reopen** | `wag na yung slides` / `di pa pala tapos yung slides` | Archives the task or unchecks `Completed` |
+| **Status or link check** | `ano pa gagawin ni steven?` / `what's left?` / `link?` | Replies in chat with open tasks and any unfinished blockers |
+| **Fix a photo draft** | *(photo)* -> *(reply)* `Si steven na sa choose topic` | Updates the assignee while keeping the deadline and other OCR tasks, then syncs |
+
+---
+
+## Files
+
+- `bot_main.py`: Polling loop, LLM/OCR pipeline, DAG/BFS Notion sync, queries, and reminders
+- `bot_nlp.py`: HTML and reply cleanup, English/Tagalog/Taglish pre-filter, and fuzzy task matching
+- `bot_teams.py`: Teams `chatsvc` helper (read, send, native `@mentions`, reactions, and image downloads)
+- `benchmark_algos.py`: Offline demos and runtime benchmarks for fuzzy matching, DFS cycle detection, and BFS deadline shifting
+- `.env`: API keys and Teams tokens (gitignored)
+- `chats.json`: Per-chat Notion IDs, cached member MRIs, reply-to-photo links, and reminder tracking (gitignored)
