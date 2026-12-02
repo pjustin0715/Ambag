@@ -72,6 +72,7 @@ ocr_threshold=0.90
 | `python bot_main.py --setup` | Interactive `.env` and Teams cURL token setup |
 | `python bot_main.py --remind` | Runs deadline reminders and overdue BFS shifts once (handy for cron) |
 | `python bot_nlp.py` | Runs local Taglish and NLP matching self-checks |
+| `python benchmark_algos.py` | Runs offline demos and runtime benchmarks for fuzzy matching, DFS, and BFS |
 
 ---
 
@@ -79,10 +80,12 @@ ocr_threshold=0.90
 
 | Intent | Example in Teams | What happens |
 |---|---|---|
+| **Create with deadline** | `do sprint 1 on 2026-09-25` | Creates `sprint 1` due `2026-09-25` |
+| **Chained sprint task** | `do sprint 4 after sprint 3 on 2026-10-26` | Creates `sprint 4` due `2026-10-26` linked after `sprint 3` |
 | **Chained Taglish tasks** | `Ako na sa research bukas, tapos si Jonas sa slides sa Thursday` | Creates both tasks in Notion with a dependency arrow and deadlines |
 | **Reassign via reply** | *(reply)* `Ako na pala dito` | Reassigns the quoted task to you |
 | **Edit prerequisite** | *(reply)* `After iprepare yung ppt` | Links `prepare ppt` as a prerequisite of the quoted task |
-| **Complete task** | `naprint ko na ang paper` *(or reply `Done`)* | Checks it off, turns the node green, and `@mentions` whoever is unblocked |
+| **Complete task** | `sprint 3 done` / `naprint ko na ang paper` *(or reply `Done`)* | Checks it off, turns the node green, and `@mentions` whoever is unblocked |
 | **Cancel or reopen** | `wag na yung slides` / `di pa pala tapos yung slides` | Archives the task or unchecks `Completed` |
 | **Status or link check** | `ano pa gagawin ni steven?` / `what's left?` / `link?` | Replies in chat with open tasks and any unfinished blockers |
 | **Fix a photo draft** | *(photo)* -> *(reply)* `Si steven na sa choose topic` | Updates the assignee while keeping the deadline and other OCR tasks, then syncs |
@@ -94,5 +97,6 @@ ocr_threshold=0.90
 - `bot_main.py`: Polling loop, LLM/OCR pipeline, DAG/BFS Notion sync, queries, and reminders
 - `bot_nlp.py`: HTML and reply cleanup, English/Tagalog/Taglish pre-filter, and fuzzy task matching
 - `bot_teams.py`: Teams `chatsvc` helper (read, send, native `@mentions`, reactions, and image downloads)
+- `benchmark_algos.py`: Offline demos and runtime benchmarks for fuzzy matching, DFS cycle detection, and BFS deadline shifting
 - `.env`: API keys and Teams tokens (gitignored)
 - `chats.json`: Per-chat Notion IDs, cached member MRIs, reply-to-photo links, and reminder tracking (gitignored)
